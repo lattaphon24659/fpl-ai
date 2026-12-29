@@ -61,7 +61,7 @@ def games(pid, g):
     return " + ".join(r) or "ไม่มีแข่ง"
 
 
-def card(i, g, mark=""):
+def card(i, g, mark="", actual=None):
     p = info[i]
     code, team = p.get("code", 0), teams.get(p["team"], {}).get("code", 0)
     shirt = f"https://fantasy.premierleague.com/dist/img/shirts/standard/shirt_{team}{'_1' if p['element_type'] == 1 else ''}-110.png"
@@ -70,12 +70,12 @@ def card(i, g, mark=""):
     tag = f"<b class='m'>{mark}</b>" if mark else ""
     return (f"<div class='c'>{tag}<img class='p' src='{photo}' onerror=\"this.onerror=null;this.src='{shirt}'\">"
             f"<img class='b' src='{badge}'><div class='n'>{html.escape(p['web_name'])}</div>"
-            f"<div class='s'>{xp[i][g]:.1f} · {games(i, g)}</div></div>")
+            f"<div class='s'>{f'{actual[i]} แต้มจริง' if actual else f'{xp[i][g]:.1f} · {games(i, g)}'}</div></div>")
 
 
-def pitch(start, g, cap=None, bench=(), triple=False):
+def pitch(start, g, cap=None, bench=(), triple=False, actual=None):
     rows = "".join("<div class='r'>" + "".join(
-        card(i, g, ("3×" if triple else "C") if i == cap else "")
+        card(i, g, ("3×" if triple else "C") if i == cap else "", actual)
         for i in start if info[i]["element_type"] == n) + "</div>" for n in (1, 2, 3, 4))
     if bench:
         rows += "<div class='r bench'>" + "".join(card(i, g) for i in bench) + "</div>"
@@ -242,7 +242,22 @@ with world:
     top = max(best, key=lambda i: xp[i][w])
     st.metric("แต้มคาดรวมกัปตัน", f"{sum(xp[i][w] for i in best) + xp[top][w]:.1f}")
     pitch(best, w, top)
-    st.caption("11 ตัวที่คาดว่าทำแต้มสูงสุด ไม่จำกัดงบ ไม่เกิน 3 คนต่อทีม")
+    st.caption("11 ตัวที่คาดว่าทำแต้มสูงสุด ไม่จำกัดงบ ไม่เกิน 3 คนต่อทีม ตัวเลขเป็นค่าเฉลี่ยที่คาด ไม่ใช่เพดานแต้ม")
+    st.subheader("ทีมยอดเยี่ยมจริงของสัปดาห์ที่ผ่านมา")
+    done = [e["id"] for e in boot["events"] if e["finished"]]
+    if done:
+        past = st.selectbox("สัปดาห์ที่จบแล้ว", done[::-1], format_func=lambda x: f"GW{x}")
+        try:
+            dream = {r["element"]: r["points"] for r in leagues.get(f"dream-team/{past}/")["team"]}
+            line = f"ทีมยอดเยี่ยมจริง {sum(dream.values())} แต้ม (ไม่นับกัปตัน)"
+            if past in history:
+                pred = history[past]
+                mine_xi = learn.best_xi(info, {i: v["ปรับเอง"] for i, v in pred.items()})
+                line += f" · ทีมที่โมเดลทายไว้ได้จริง {sum(pred[i]['จริง'] for i in mine_xi):.0f} แต้ม"
+            st.write(line)
+            pitch(list(dream), past, actual=dream)
+        except Exception as e:
+            st.warning(f"ดึงทีมยอดเยี่ยมไม่สำเร็จ: {e}")
 
 with upcoming:
     st.write("นักเตะในทีมตอนนี้")
