@@ -1,0 +1,5 @@
+streamlit>=1.56
+requests
+numpy
+pandas
+pulp<3
