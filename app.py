@@ -2,6 +2,7 @@ import contextlib
 import html
 import io
 import itertools
+import re
 import time
 
 import pandas as pd
@@ -9,6 +10,7 @@ import streamlit as st
 
 import fpl_ai_v5 as fpl
 import fpl_learn_v4 as learn
+import leagues
 import news
 
 st.set_page_config(page_title="FPL AI", page_icon="⚽", layout="wide")
@@ -89,18 +91,34 @@ def pitch(start, g, cap=None, bench=(), triple=False):
 
 st.title("⚽ FPL AI ผู้ช่วยจัดทีม")
 a, b = st.columns([2, 3])
-team_id = a.number_input("เลขทีม FPL", min_value=1, step=1, value=int(st.query_params.get("team", 1)))
+st.session_state.setdefault("team_raw", st.query_params.get("team", ""))
+raw = a.text_input("รหัสทีม FPL (หรือวางลิงก์หน้าคะแนน)", key="team_raw", placeholder="1234567")
+found = re.search(r"entry/(\d+)", raw) or re.fullmatch(r"\s*(\d+)\s*", raw)
+team_id = int(found.group(1)) if found else 0
+page = st.radio("หน้า", ["วิเคราะห์ทีม", "ลีกของฉัน"], horizontal=True, key="page", label_visibility="collapsed")
 doubt = b.text_input("ข่าวตัวจริง (ไม่บังคับ)", placeholder="Haaland=0.5,Saka=0")
 hits = st.checkbox("ยอมย้ายเกินโควตา (หัก 4 แต้ม)")
 rotate = st.checkbox("ลดแต้มคาดเมื่อมีบอลถ้วย/ยุโรปใกล้กัน", value=True)
 if st.button("วิเคราะห์ทีม", type="primary"):
     st.session_state.go = True
-    st.query_params["team"] = str(team_id)
 if st.button("ดึงข้อมูลใหม่ตอนนี้"):
     st.cache_resource.clear()
     st.cache_data.clear()
+if not team_id:
+    st.info("ใส่รหัสทีมก่อน")
+    st.stop()
+st.query_params["team"] = str(team_id)
+try:
+    me = leagues.get(f"entry/{team_id}/")
+    st.success(f"{me['name']} · {me['player_first_name']} {me['player_last_name']} (รหัส {team_id})")
+    if page == "ลีกของฉัน":
+        leagues.show(team_id)
+        st.stop()
+except Exception as e:
+    st.error(f"ดึงข้อมูลทีมหรือลีกไม่สำเร็จ ตรวจรหัสทีมแล้วลองใหม่: {e}")
+    st.stop()
 if not st.session_state.get("go"):
-    st.info("ใส่เลขทีม แล้วกด วิเคราะห์ทีม")
+    st.info("กด วิเคราะห์ทีม")
     st.stop()
 
 try:
