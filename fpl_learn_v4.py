@@ -3,11 +3,13 @@
 """
 import csv
 import io
+import math
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pulp
 import requests
 import fpl_ai_v5 as fpl
+import match
 
 SUM = ["total_points", "minutes", "starts", "expected_goals", "expected_assists",
        "expected_goals_conceded", "bonus", "ict_index", "yellow_cards", "saves",
@@ -25,7 +27,7 @@ def past_rows():
     for season in PAST:
         r = requests.get(URL.format(season), timeout=60)
         r.raise_for_status()
-        players, games = {}, {}
+        players, games, matches, cache = {}, {}, {}, {}
         for row in csv.DictReader(io.StringIO(r.content.decode("utf-8", "replace"))):
             if row["position"] not in posn or not row["team_h_score"]:
                 continue
@@ -37,6 +39,8 @@ def past_rows():
             hs, as_ = float(row["team_h_score"]), float(row["team_a_score"])
             games.setdefault(opp, {})[row["fixture"]] = (row["round"], as_ if home else hs, hs if home else as_)
             players.setdefault(row["element"], []).append(row)
+            m = matches.setdefault(row["fixture"], {"gw": row["round"], "score": (hs, as_)})
+            m["a" if home else "h"] = opp
 
         def power(team, g):
             played = [v for v in games.get(team, {}).values() if v[0] < g]
@@ -49,8 +53,15 @@ def past_rows():
                 past = [y for y in h if y["round"] < x["round"]]
                 if len(past) < 3 or not any(y["minutes"] for y in past[-4:]):
                     continue
-                f = features(past, posn[x["position"]], float(x["was_home"] == "True"),
-                             power(int(x["opponent_team"]), x["round"]), market_of(x))
+                g, home = x["round"], x["was_home"] == "True"
+                if g not in cache:
+                    cache[g] = match.ratings([(m["gw"], m["h"], m["a"], *m["score"]) for m in matches.values()
+                                              if m["gw"] < g and "h" in m and "a" in m])
+                m = matches[x["fixture"]]
+                if "h" not in m or "a" not in m:
+                    continue
+                f = features(past, posn[x["position"]], float(home), power(int(x["opponent_team"]), g),
+                             market_of(x), odds_for(cache[g], m["h"], m["a"], home))
                 out.append((x["round"], None, f, x["total_points"]))
         print(f"เรียนรู้จากฤดูกาล {season} แล้ว (ตัวอย่างสะสม {len(out):,})")
     return out
@@ -74,7 +85,7 @@ def strength(fixtures, team, before):
     return f_ / n, a_ / n
 
 
-def features(past, pos, home, opp, market):
+def features(past, pos, home, opp, market, odds):
     """market = (ราคา, จำนวนคนถือ, ยอดซื้อสุทธิ) ก่อนเดดไลน์"""
     n = max(1, len(past))
     last = past[-4:]
@@ -91,7 +102,20 @@ def features(past, pos, home, opp, market):
             sum(num(r, "minutes") == 0 for r in past[-6:])]
     value, selected, balance = (float(v or 0) for v in market)
     mk = [value, np.log1p(selected), balance / (selected + 1000)]
-    return x + p + [home * play, opp[1] * play * attack, opp[0] * play * (1 - attack), len(past) / n] + mins + mk
+    return x + p + [home * play, opp[1] * play * attack, opp[0] * play * (1 - attack), len(past) / n] + mins + mk + [play * odds[0], play * odds[1] * attack,
+                                                                          play * math.exp(-odds[2]) * (1 - attack)]
+
+
+def team_ratings(fixtures, before):
+    """พลังรุก/รับจากสกอร์ของนัดก่อน GW ที่กำหนด"""
+    return match.ratings([(f.get("kickoff_time") or f["event"], f["team_h"], f["team_a"], f["team_h_score"], f["team_a_score"])
+                          for f in fixtures if f["finished"] and f["event"] and f["event"] < before])
+
+
+def odds_for(rating, h, a, home):
+    """(โอกาสชนะ, ประตูคาดได้, ประตูคาดเสีย) ของฝั่งที่นักเตะอยู่"""
+    w, _, l, lh, la = match.probabilities(rating, h, a)
+    return (w, lh, la) if home else (l, la, lh)
 
 
 def market_of(r):
@@ -107,7 +131,9 @@ def ridge(X, y, lam=20.0):
 
 def dataset(boot, fixtures, hist):
     pos = {p["id"]: p["element_type"] for p in boot["elements"]}
-    cache, rows = {}, []
+    cache, rows, ratings = {}, [], {}
+    by_id = {f.get("id"): f for f in fixtures}
+    team_of = {p["id"]: p["team"] for p in boot["elements"]}
     for i, h in hist.items():
         for r in h:
             g = r["round"]
@@ -117,7 +143,13 @@ def dataset(boot, fixtures, hist):
             key = (r["opponent_team"], g)
             if key not in cache:
                 cache[key] = strength(fixtures, *key)
-            rows.append((g, i, features(past, pos[i], float(r["was_home"]), cache[key], market_of(r)), r["total_points"]))
+            if g not in ratings:
+                ratings[g] = team_ratings(fixtures, g)
+            f = by_id.get(r.get("fixture"))
+            h_id, a_id = (f["team_h"], f["team_a"]) if f else (
+                (team_of[i], r["opponent_team"]) if r["was_home"] else (r["opponent_team"], team_of[i]))
+            odds = odds_for(ratings[g], h_id, a_id, r["was_home"])
+            rows.append((g, i, features(past, pos[i], float(r["was_home"]), cache[key], market_of(r), odds), r["total_points"]))
     return rows
 
 
@@ -204,6 +236,7 @@ def main():
             return base
         out = {}
         now = gws[0]
+        rating = team_ratings(fx, now)
         for p in b["elements"]:
             i, h = p["id"], hist.get(p["id"], [])
             chance = p["chance_of_playing_next_round"]
@@ -223,7 +256,8 @@ def main():
                         owned = float(p.get("selected_by_percent") or 0) / 100 * b.get("total_players", 0)
                         flow = (p.get("transfers_in_event", 0) - p.get("transfers_out_event", 0)) if k == 0 else 0
                         market = (p["now_cost"], owned, flow)
-                        total += float(np.dot(w, features(h, p["element_type"], float(home), opp, market)))
+                        total += float(np.dot(w, features(h, p["element_type"], float(home), opp, market,
+                                                           odds_for(rating, f["team_h"], f["team_a"], home))))
                 ml = max(0.0, total) * avail
                 a = {"เรียนรู้": 1.0, "ผสม": 0.5}.get(best)
                 a = self_weight(now) if a is None else a

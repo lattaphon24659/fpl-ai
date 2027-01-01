@@ -2,6 +2,7 @@ import contextlib
 import html
 import io
 import itertools
+import math
 import re
 import time
 
@@ -11,6 +12,7 @@ import streamlit as st
 import fpl_ai_v5 as fpl
 import fpl_learn_v4 as learn
 import leagues
+import match
 import news
 
 st.set_page_config(page_title="FPL AI", page_icon="⚽", layout="wide")
@@ -199,7 +201,7 @@ def auto_refresh():
 
 
 auto_refresh()
-mine, cards, world, upcoming, growth, wire = st.tabs(["ทีมของฉัน", "การ์ด", "ทีมแต้มสูงสุด", "นัดถัดไป", "การเรียนรู้", "ข่าวและโปรแกรมถี่"])
+mine, cards, world, upcoming, growth, wire, odds = st.tabs(["ทีมของฉัน", "การ์ด", "ทีมแต้มสูงสุด", "นัดถัดไป", "การเรียนรู้", "ข่าวและโปรแกรมถี่", "โอกาสชนะ"])
 
 with mine:
     g = st.selectbox("สัปดาห์", gws, format_func=lambda x: f"GW{x}")
@@ -296,3 +298,44 @@ with wire:
             for title, link, date in found or []:
                 st.markdown(f"- [{title.replace('[', '(').replace(']', ')')}]({link}) · {date}")
     st.caption("หัวข้อข่าวไม่ถูกนำไปคิดแต้มอัตโนมัติ ถ้าข่าวบอกว่าใครอาจไม่ลง ให้ใส่ในช่องข่าวตัวจริงด้านบน")
+
+with odds:
+    gw = st.selectbox("สัปดาห์   ", gws, format_func=lambda x: f"GW{x}")
+    rating = learn.team_ratings(fixtures, gws[0])
+    results = sorted((f for f in fixtures if f["finished"] and f["event"]), key=lambda f: f.get("kickoff_time") or "")
+
+    def form(t):
+        marks = []
+        for f in results:
+            if t in (f["team_h"], f["team_a"]):
+                diff = (f["team_h_score"] - f["team_a_score"]) * (1 if f["team_h"] == t else -1)
+                marks.append("🟢" if diff > 0 else "🔴" if diff < 0 else "⚪")
+        return "".join(marks[-5:])
+
+    sides = []
+    for f in (f for f in fixtures if f["event"] == gw):
+        h, a = f["team_h"], f["team_a"]
+        w, d, l, lh, la = match.probabilities(rating, h, a)
+        for t, opp, win, against, place in ((h, a, w, la, "เหย้า"), (a, h, l, lh, "เยือน")):
+            sides.append({"ทีม": teams.get(t, {}).get("name", t), "เจอ": teams.get(opp, {}).get("name", opp),
+                          "สนาม": place, "ชนะ %": round(win * 100), "เสมอ %": round(d * 100),
+                          "คลีนชีต %": round(math.exp(-against) * 100), "ฟอร์มเรา": form(t), "ฟอร์มคู่แข่ง": form(opp),
+                          "_id": t})
+    if not sides:
+        st.info("สัปดาห์นี้ยังไม่มีนัด")
+    else:
+        sides.sort(key=lambda r: -r["ชนะ %"])
+        st.dataframe(pd.DataFrame(sides).drop(columns="_id"), hide_index=True)
+        st.subheader("ตัวน่าเลือก")
+        win = {}
+        for r in sides:
+            win[r["_id"]] = max(r["ชนะ %"], win.get(r["_id"], 0))
+        for pos, label in ((1, "ผู้รักษาประตู"), (2, "กองหลัง"), (3, "กองกลาง"), (4, "กองหน้า")):
+            top = sorted((i for i, p in info.items() if p["element_type"] == pos and p["team"] in win),
+                         key=lambda i: -xp[i][gw])[:5]
+            st.markdown(f"**{label}**")
+            st.dataframe(pd.DataFrame([{
+                "ชื่อ": info[i]["web_name"], "แต้มคาด": round(xp[i][gw], 1), "ทีมชนะ %": win[info[i]["team"]],
+                "นัด": games(i, gw), "ราคา": info[i]["now_cost"] / 10, "มีในทีมแล้ว": "✅" if i in current else "",
+            } for i in top]), hide_index=True)
+    st.caption("เปอร์เซ็นต์ประมาณจากสกอร์ฤดูกาลนี้ ไม่ได้รวมตัวเจ็บหรือการพักตัว อันดับตัวน่าเลือกเรียงตามแต้มคาด")
